@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 type RepoStreakProps = {
   owner: string;
@@ -17,6 +17,7 @@ type GitHubCommit = {
 
 type StreakStats = {
   todayUtc: string;
+  currentStreakEndUtc: string;
   currentStreak: number;
   bestStreak: number;
   totalDaysWithCommits: number;
@@ -38,10 +39,23 @@ function addUtcDays(utcDay: string, deltaDays: number) {
 }
 
 function computeStreaks(dailyCounts: Array<{ dayUtc: string; count: number }>) {
+  const lastIndex = dailyCounts.length - 1;
+
   let currentStreak = 0;
-  for (let i = dailyCounts.length - 1; i >= 0; i -= 1) {
-    if (dailyCounts[i].count <= 0) break;
-    currentStreak += 1;
+  let currentStreakEndUtc = dailyCounts[lastIndex]?.dayUtc ?? toUtcDayString(new Date());
+
+  if (lastIndex >= 0) {
+    const todayCount = dailyCounts[lastIndex].count;
+    const yesterdayCount = lastIndex > 0 ? dailyCounts[lastIndex - 1].count : 0;
+
+    const endIndex = todayCount > 0 ? lastIndex : yesterdayCount > 0 ? lastIndex - 1 : -1;
+    if (endIndex >= 0) {
+      currentStreakEndUtc = dailyCounts[endIndex].dayUtc;
+      for (let i = endIndex; i >= 0; i -= 1) {
+        if (dailyCounts[i].count <= 0) break;
+        currentStreak += 1;
+      }
+    }
   }
 
   let bestStreak = 0;
@@ -56,7 +70,42 @@ function computeStreaks(dailyCounts: Array<{ dayUtc: string; count: number }>) {
   }
 
   const totalDaysWithCommits = dailyCounts.reduce((acc, d) => acc + (d.count > 0 ? 1 : 0), 0);
-  return { currentStreak, bestStreak, totalDaysWithCommits };
+  return { currentStreakEndUtc, currentStreak, bestStreak, totalDaysWithCommits };
+}
+
+function parseRateLimit(response: Response) {
+  const remaining = Number(response.headers.get("x-ratelimit-remaining") ?? "");
+  const limit = Number(response.headers.get("x-ratelimit-limit") ?? "");
+  const reset = Number(response.headers.get("x-ratelimit-reset") ?? "");
+  return {
+    remaining: Number.isFinite(remaining) ? remaining : undefined,
+    limit: Number.isFinite(limit) ? limit : undefined,
+    reset: Number.isFinite(reset) ? reset : undefined
+  };
+}
+
+function formatReset(resetSeconds: number) {
+  const date = new Date(resetSeconds * 1000);
+  return `${date.toLocaleString()} (${toUtcDayString(date)} UTC)`;
+}
+
+async function readGitHubError(response: Response) {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      const body = (await response.json()) as { message?: unknown };
+      if (typeof body?.message === "string" && body.message.trim()) return body.message.trim();
+    } catch {
+      // ignore
+    }
+  }
+
+  try {
+    const text = await response.text();
+    return text.trim() ? text.trim() : response.statusText;
+  } catch {
+    return response.statusText;
+  }
 }
 
 async function fetchRepoCommits(params: {
@@ -65,8 +114,10 @@ async function fetchRepoCommits(params: {
   username?: string;
   sinceIso: string;
   maxPages?: number;
+  token?: string;
+  signal?: AbortSignal;
 }) {
-  const { owner, repo, username, sinceIso, maxPages = 10 } = params;
+  const { owner, repo, username, sinceIso, maxPages = 10, token, signal } = params;
   const commits: GitHubCommit[] = [];
 
   for (let page = 1; page <= maxPages; page += 1) {
@@ -76,13 +127,18 @@ async function fetchRepoCommits(params: {
     url.searchParams.set("since", sinceIso);
     if (username) url.searchParams.set("author", username);
 
-    // Optional: add auth to avoid rate limits
-    // const token = import.meta.env.VITE_GITHUB_TOKEN as string | undefined;
-    // const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-    const response = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
+    const headers: Record<string, string> = { Accept: "application/vnd.github+json" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const response = await fetch(url, { headers, signal });
     if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      throw new Error(`GitHub API error ${response.status}: ${text || response.statusText}`);
+      const apiMessage = await readGitHubError(response);
+      const rate = parseRateLimit(response);
+      const rateNote =
+        response.status === 403 && rate.remaining === 0 && rate.reset
+          ? ` (rate limit resets at ${formatReset(rate.reset)})`
+          : "";
+      throw new Error(`GitHub API error ${response.status}: ${apiMessage}${rateNote}`);
     }
 
     const pageCommits = (await response.json()) as GitHubCommit[];
@@ -98,11 +154,16 @@ export default function RepoStreak({ owner, repo, username, days = 90 }: RepoStr
   const [error, setError] = useState<string | null>(null);
   const [stats, setStats] = useState<StreakStats | null>(null);
 
+  const token = useMemo(() => {
+    const maybe = import.meta.env.VITE_GITHUB_TOKEN as string | undefined;
+    return typeof maybe === "string" && maybe.trim() ? maybe.trim() : undefined;
+  }, []);
+
   const todayUtc = useMemo(() => toUtcDayString(new Date()), []);
   const startUtc = useMemo(() => addUtcDays(todayUtc, -(Math.max(1, days) - 1)), [todayUtc, days]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
 
     async function run() {
       setLoading(true);
@@ -111,7 +172,7 @@ export default function RepoStreak({ owner, repo, username, days = 90 }: RepoStr
 
       try {
         const sinceIso = new Date(`${startUtc}T00:00:00.000Z`).toISOString();
-        const commits = await fetchRepoCommits({ owner, repo, username, sinceIso });
+        const commits = await fetchRepoCommits({ owner, repo, username, sinceIso, token, signal: controller.signal });
 
         const countsByDay = new Map<string, number>();
         for (const c of commits) {
@@ -127,28 +188,28 @@ export default function RepoStreak({ owner, repo, username, days = 90 }: RepoStr
           dailyCounts.push({ dayUtc, count: countsByDay.get(dayUtc) ?? 0 });
         }
 
-        const { currentStreak, bestStreak, totalDaysWithCommits } = computeStreaks(dailyCounts);
+        const { currentStreakEndUtc, currentStreak, bestStreak, totalDaysWithCommits } = computeStreaks(dailyCounts);
         const next: StreakStats = {
           todayUtc,
+          currentStreakEndUtc,
           currentStreak,
           bestStreak,
           totalDaysWithCommits,
           dailyCounts
         };
 
-        if (!cancelled) setStats(next);
+        setStats(next);
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (!cancelled) setLoading(false);
+        setLoading(false);
       }
     }
 
     run();
-    return () => {
-      cancelled = true;
-    };
-  }, [owner, repo, username, days, startUtc, todayUtc]);
+    return () => controller.abort();
+  }, [owner, repo, username, days, startUtc, todayUtc, token]);
 
   if (loading) return <div>Loading streak…</div>;
   if (error) return <div style={{ color: "crimson" }}>Error: {error}</div>;
@@ -168,7 +229,12 @@ export default function RepoStreak({ owner, repo, username, days = 90 }: RepoStr
         </div>
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
           <div>
-            <div style={{ fontSize: 12, opacity: 0.75 }}>Current streak (ending {stats.todayUtc} UTC)</div>
+            <div style={{ fontSize: 12, opacity: 0.75 }}>
+              Current streak (as of {stats.todayUtc} UTC)
+              {stats.currentStreak > 0 && stats.currentStreakEndUtc !== stats.todayUtc
+                ? ` · last commit day: ${stats.currentStreakEndUtc}`
+                : ""}
+            </div>
             <div style={{ fontSize: 28, fontWeight: 700 }}>{stats.currentStreak} days</div>
           </div>
           <div>
